@@ -1,0 +1,11 @@
+# Exuma Secrets hosted release checks
+
+This candidate is for the existing public `Exuma-Secrets/Exuma-Secrets-Explorer-Hub` repository. Its scheduled GitHub workflow checks the public Exuma Secrets website every 15 minutes. A newly published Replit release is identified by `/static/website-release.json`. The workflow checks the marker before and after testing the Passport map, grocery filter, podcast players, signed-out guide checkout, AI trip planner sign-in and Exuma Insider signup page and public issue.
+
+The workflow reads earlier results with GitHub’s short-lived, read-only Actions token. It needs no repository secrets or website login. Results list only the public release marker and each check’s status. Browser screenshots, page contents and detailed diagnostics are excluded from this public repository. A failed browser check gets one retry for that release. Review the result in GitHub Actions.
+
+The standard GitHub-hosted Ubuntu runner is free for a public repository. The website still handles a small number of ordinary Replit requests. A scheduled run can start late or be dropped. The next successful run checks the latest release it sees. Releases replaced between scheduled runs can be missed. GitHub may pause a public repository’s schedule after 60 days of inactivity. Results expire after 90 days, after which the monitor can recheck the current release. [GitHub Actions billing](https://docs.github.com/en/actions/concepts/billing-and-usage) · [Scheduled workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+Adding or changing the workflow or its check files on the default branch starts a run. You can also start the monitor from the Actions tab. Keep `monitor/website-monitor.mjs` synchronized with the private dashboard’s public browser checks. The hosted copy uses the Edge browser already installed on GitHub’s Ubuntu runner so the podcast checks have the media codecs available in a released browser. The private dashboard remains available for diagnostic screenshots and fuller reports. [Ubuntu runner software](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md#browsers-and-drivers)
+
+Run the release and artifact tests with `node --test monitor/release-check.test.mjs`.
