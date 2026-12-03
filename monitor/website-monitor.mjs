@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+
+const origin = "https://exumasecretsapp.com";
+const mapHost = "[data-passport-map]";
+const coastPath = mapHost + " .leaflet-overlay-pane svg path";
+const defaultTimeout = 12_000;
+
+async function passportMap(page) {
+  const map = page.locator(mapHost);
+  await map.waitFor({ state: "visible" });
+  await map.scrollIntoViewIfNeeded();
+  await page.waitForFunction(
+    (selector) => (document.querySelector(selector)?.getAttribute("d")?.length ?? 0) > 30,
+    coastPath,
+    { timeout: defaultTimeout },
+  );
+  const pinCount = await map.locator(".passport-map-pin").count();
+  const placeCount = await page.locator("[data-passport-place]").count();
+  assert.ok(placeCount > 0 && pinCount === placeCount,
+    "Expected a map pin for each Passport place. Found " + pinCount + " pins and " + placeCount + " places.");
+  assert.equal(await map.locator(".leaflet-tile").count(), 0, "Raster tile images reappeared on the Passport map.");
+
+  const initialCoast = await page.locator(coastPath).getAttribute("d");
+  await map.getByRole("button", { name: "Zoom in", exact: true }).click();
+  await page.waitForFunction(
+    ({ selector, original }) => {
+      const path = document.querySelector(selector)?.getAttribute("d");
+      return Boolean(path && path !== original);
+    },
+    { selector: coastPath, original: initialCoast },
+    { timeout: defaultTimeout },
+  );
+
+  const beach = "Tropic of Cancer Beach";
+  await page.getByRole("searchbox", { name: "Find a place" }).fill(beach);
+  await page.getByRole("status").getByText("1 matching place", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Show on map", exact: true })
+    .filter({ visible: true }).click();
+  await map.locator(".leaflet-popup-content").getByText(beach, { exact: true }).waitFor();
+
+  return "Coastline rendered and redrew on zoom. All " + pinCount +
+    " Passport pins loaded without raster tiles. Search and Show on map opened the Tropic of Cancer Beach pin.";
+}
+
+async function groceryFilter(page) {
+  const area = "Hoopers Bay";
+  const pickArea = page.getByRole("combobox", { name: "Area" });
+  await pickArea.selectOption({ label: area });
+  await Promise.all([
+    page.waitForURL((url) => url.origin === origin &&
+      url.pathname === "/groceries-in-exuma" && url.searchParams.get("area") === area),
+    page.getByRole("button", { name: "Show branches" }).click(),
+  ]);
+  const results = page.getByRole("region", { name: "Branches in Hoopers Bay" });
+  await results.getByRole("article", { name: /Smitty/i }).waitFor();
+  await results.getByRole("article", { name: "Exuma Markets Hoopers Bay" }).waitFor();
+  const branchCount = await results.getByRole("article").count();
+  assert.ok(branchCount >= 2, "Expected the Hoopers Bay grocery branch listings.");
+  return "Selected Hoopers Bay in the area filter and confirmed " + branchCount +
+    " branch results, including Smittys Convenience and Exuma Markets Hoopers Bay.";
+}
+
+const episodes = [
+  { id: "8cb49ca4426338160baf", title: "Little Exuma: One Beach, One Good Lunch" },
+  { id: "b322fc57227908e5abc0", title: "The Swirly Sea of Exuma" },
+];
+
+async function podcastPlayback(page) {
+  const played = [];
+  for (const { id, title } of episodes) {
+    const selector = "audio[src='/podcast/audio/" + id + "']";
+    const player = page.locator(selector);
+    await player.waitFor({ state: "visible" });
+    await player.scrollIntoViewIfNeeded();
+    const initialTime = await player.evaluate((audio) => {
+      audio.muted = true;
+      void audio.play().catch(() => {});
+      return audio.currentTime;
+    });
+
+    try {
+      const result = await page.waitForFunction(({ selector, start }) => {
+        const audio = document.querySelector(selector);
+        if (!audio) return false;
+        if (audio.error) return { error: audio.error.message || "Media error " + audio.error.code };
+        if (!audio.paused && audio.readyState >= 2 && audio.currentTime > start + 0.2) {
+          return { seconds: audio.currentTime - start };
+        }
+        return false;
+      }, { selector, start: initialTime }, { timeout: defaultTimeout });
+      const playback = await result.jsonValue();
+      assert.ok(playback.seconds > 0, title + " failed to play. " + playback.error);
+      played.push(title);
+    } finally {
+      await player.evaluate((audio) => audio.pause()).catch(() => {});
+    }
+  }
+  return "Both podcast players loaded media and advanced playback time. " + played.join(" and ") + ".";
+}
+
+async function checkoutGate(page) {
+  const productPath = "/shop/travel-guide";
+  const checkoutPath = "/api/travel-guide/checkout";
+  const buy = page.getByRole("button", { name: "Buy & download" });
+  await buy.waitFor({ state: "visible" });
+  assert.ok(await buy.isEnabled(), "The guide purchase button is disabled.");
+  const form = await buy.evaluate((button) => ({
+    action: button.formAction && button.hasAttribute("formaction") ? button.formAction : button.form?.action,
+    method: button.formMethod && button.hasAttribute("formmethod") ? button.formMethod : button.form?.method,
+  }));
+  assert.equal(form.action, origin + checkoutPath, "The guide purchase form action changed.");
+  assert.equal(form.method, "post", "The guide purchase form method changed.");
+
+  // Check only the anonymous gate. Never submit identity or payment information or follow a payment redirect.
+  const gate = await page.request.post(origin + checkoutPath, {
+    headers: { Origin: origin },
+    maxRedirects: 0,
+    timeout: defaultTimeout,
+  });
+  try {
+    assert.equal(gate.status(), 303, "Anonymous guide checkout did not return a 303 sign-in redirect.");
+    const location = gate.headers().location;
+    assert.ok(location, "Anonymous checkout sent no redirect URL.");
+    const destination = new URL(location, origin);
+    assert.equal(destination.origin + destination.pathname, origin + "/sign-in", "Unexpected checkout redirect.");
+    assert.equal(destination.searchParams.get("redirect_url"), productPath, "Sign-in does not return to the guide.");
+  } finally {
+    await gate.dispose();
+  }
+
+  return "The visible Buy & download form uses the guide checkout endpoint. Anonymous checkout redirected to sign-in with a return link to the guide.";
+}
+
+async function tripDraftSignIn(page) {
+  const planner = page.getByRole("region", { name: "Build a trip with AI" });
+  await planner.getByRole("button", { name: "Build my draft" }).waitFor();
+  assert.equal(await planner.getByRole("button", { name: "Save this trip" }).isVisible(), false,
+    "The save action was visible before a draft was created.");
+  const gate = await page.request.post(origin + "/api/ai-trip-planner/draft", {
+    data: {},
+    headers: { Origin: origin },
+    maxRedirects: 0,
+    timeout: defaultTimeout,
+  });
+  try {
+    assert.equal(gate.status(), 401, "Anonymous draft generation did not require sign-in.");
+    assert.equal((await gate.json()).code, "AUTH_REQUIRED", "The planner returned an unexpected sign-in response.");
+  } finally {
+    await gate.dispose();
+  }
+  return "The interactive planner loaded. Draft generation requires an account and saving is available after review.";
+}
+
+async function newsletterSignup(page) {
+  const signup = page.getByRole("region", { name: "Join the newsletter" });
+  await signup.getByRole("checkbox", { name: /email me exuma insider/i }).waitFor();
+  const issue = page.getByRole("link", { name: "An Exuma trip with room for the weather" });
+  const response = await page.request.get(origin + await issue.getAttribute("href"), { timeout: defaultTimeout });
+  try {
+    assert.equal(response.status(), 200, "The first newsletter issue failed to load.");
+    assert.match(await response.text(), /An Exuma trip with room for the weather/);
+  } finally {
+    await response.dispose();
+  }
+  return "The opt-in form was ready and the public first issue loaded.";
+}
+
+const suite = [
+  { name: "Passport map and place search", path: "/map?collection=passport", test: passportMap },
+  { name: "Grocery branch filter", path: "/groceries-in-exuma", test: groceryFilter },
+  { name: "Both podcast players", path: "/podcast", test: podcastPlayback },
+  { name: "Travel-guide checkout sign-in", path: "/shop/travel-guide", test: checkoutGate },
+  { name: "AI trip planner and sign-in", path: "/exuma-trip-planner", test: tripDraftSignIn },
+  { name: "Exuma Insider signup and first issue", path: "/newsletter", test: newsletterSignup },
+];
+
+async function runCheck(browser, entry) {
+  let context;
+  try {
+    context = await browser.newContext({ viewport: { width: 1280, height: 950 }, reducedMotion: "reduce" });
+    const page = await context.newPage();
+    page.setDefaultTimeout(defaultTimeout);
+    const response = await page.goto(origin + entry.path, { waitUntil: "domcontentloaded", timeout: 18_000 });
+    assert.equal(response?.status(), 200, "Public page did not return HTTP 200.");
+    assert.equal(new URL(page.url()).origin, origin, "Public page redirected away from Exuma Secrets.");
+    await entry.test(page);
+    return { name: entry.name, status: "pass" };
+  } catch {
+    return { name: entry.name, status: "fail" };
+  } finally {
+    await context?.close().catch(() => {});
+  }
+}
+
+export async function runMonitor() {
+  const checkedAt = new Date().toISOString();
+  let browser;
+  try {
+    const { chromium } = await import("playwright");
+    browser = await chromium.launch({
+      channel: "msedge",
+      headless: true,
+      timeout: 12_000,
+      env: { ...process.env, RELEASE_HISTORY_TOKEN: "" },
+      args: ["--autoplay-policy=no-user-gesture-required"],
+    });
+  } catch {
+    return { checkedAt, checks: suite.map(({ name }) => ({ name, status: "skipped" })) };
+  }
+
+  try {
+    const checks = await Promise.all(suite.map((entry) => runCheck(browser, entry)));
+    return { checkedAt, checks };
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
