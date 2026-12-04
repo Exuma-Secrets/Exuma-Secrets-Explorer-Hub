@@ -65,29 +65,30 @@ async function groceryFilter(page) {
     " branch results, including Smittys Convenience and Exuma Markets Hoopers Bay.";
 }
 
+async function readPublicReviewJson(page, path, { status = 200, noStore = false } = {}) {
+  const response = await page.request.get(origin + path, {
+    maxRedirects: 0, timeout: defaultTimeout, headers: { Accept: "application/json" },
+  });
+  try {
+    assert.equal(response.status(), status, "Unexpected public review response status for " + path);
+    if (status !== 200) return null;
+    const headers = response.headers();
+    assert.match(headers["content-type"] ?? "", /^application\/json\b/i);
+    if (noStore) assert.match(headers["cache-control"] ?? "", /\bno-store\b/i);
+    return await response.json();
+  } finally {
+    await response.dispose();
+  }
+}
+
 export async function publicReviewRatings(page) {
   const placeId = 52;
   const missingPlaceId = 2147483647;
-  const reviewPath = "/api/reviews";
-  async function read(path, status = 200) {
-    const response = await page.request.get(origin + reviewPath + path, {
-      maxRedirects: 0, timeout: defaultTimeout, headers: { Accept: "application/json" },
-    });
-    try {
-      assert.equal(response.status(), status, "Unexpected public review response status for " + path);
-      if (status !== 200) return null;
-      assert.match(response.headers()["content-type"] ?? "", /^application\/json\b/i);
-      return await response.json();
-    } finally {
-      await response.dispose();
-    }
-  }
-
   const [summary, reviews, legacy] = await Promise.all([
-    read("/public-summary/" + placeId),
-    read("/poi/" + placeId),
-    read("/rating/" + placeId),
-    read("/public-summary/" + missingPlaceId, 404),
+    readPublicReviewJson(page, "/api/reviews/public-summary/" + placeId),
+    readPublicReviewJson(page, "/api/reviews/poi/" + placeId),
+    readPublicReviewJson(page, "/api/reviews/rating/" + placeId),
+    readPublicReviewJson(page, "/api/reviews/public-summary/" + missingPlaceId, { status: 404 }),
   ]);
   assert.ok(summary && typeof summary === "object" && !Array.isArray(summary),
     "Expected a public review summary object.");
@@ -141,6 +142,44 @@ export async function publicReviewRatings(page) {
     "Expected the legacy average rating as a number, decimal string, or null.");
   assert.equal(legacyAverage === null ? null : Number(legacyAverage), average(2),
     "The legacy rating does not agree with approved reviews.");
+}
+
+export async function publicReviewSearch(page) {
+  const placeId = 52;
+  const search = async query => {
+    const path = "/api/search/reviews?" + new URLSearchParams({ q: query });
+    const result = await readPublicReviewJson(page, path, { noStore: true });
+    assert.ok(Array.isArray(result?.items) && result.items.length <= 20 && result.indexing === false,
+      "Expected a completed, bounded public review search.");
+    return result.items;
+  };
+  const [original, lowercase, literal, short, reviews] = await Promise.all([
+    search("Haulover Bay"),
+    search("  haulover bay  "),
+    search("%%"),
+    search("%"),
+    readPublicReviewJson(page, "/api/reviews/poi/" + placeId, { noStore: true }),
+  ]);
+  assert.ok(Array.isArray(reviews), "Expected the approved public review list.");
+  const approvedIds = new Set(reviews.filter(review =>
+    review?.moderationStatus === "approved" && !review.flagged && review.poiId === placeId).map(review => review.id));
+
+  const keys = items => items.map(item => {
+    assert.ok((item?.type === "poi" || item?.type === "product") && Number.isSafeInteger(item.id) &&
+      item.id > 0 && Number.isSafeInteger(item.targetId) && item.targetId > 0, "Invalid public search result.");
+    if (item.type === "poi" && item.targetId === placeId) {
+      assert.ok(approvedIds.has(item.id), "Search returned a review outside the approved place list.");
+    }
+    return item.type + ":" + item.targetId + ":" + item.id;
+  }).sort();
+  const originalKeys = keys(original);
+  const lowercaseKeys = keys(lowercase);
+  assert.ok(new Set(originalKeys).size === originalKeys.length &&
+    originalKeys.join(",") === lowercaseKeys.join(","), "Review search changed with case or surrounding spaces.");
+  keys(literal);
+  assert.ok(literal.every(item => [item.targetName, item.text, item.userName].some(value =>
+    typeof value === "string" && value.includes("%%"))), "Review search treated a percent sign as a wildcard.");
+  assert.equal(short.length, 0, "A one-character review search should return no results.");
 }
 
 const episodes = [
@@ -340,6 +379,7 @@ const suite = [
   { name: "Passport film availability and signed-out access", path: "/passport-preview", test: passportMediaAvailability },
   { name: "Grocery branch filter", path: "/groceries-in-exuma", test: groceryFilter },
   { name: "Public place review ratings", path: "/place/52", test: publicReviewRatings },
+  { name: "Public review search", path: "/place/52", test: publicReviewSearch },
   { name: "Both podcast players", path: "/podcast", test: podcastPlayback },
   { name: "Publisher podcast feed and Follow link", path: "/podcast", test: publisherPodcastFeed },
   { name: "Travel-guide checkout sign-in", path: "/shop/travel-guide", test: checkoutGate },
