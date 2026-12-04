@@ -373,10 +373,46 @@ export async function passportMediaAvailability(page) {
   }
 }
 
+export async function passportAdminReadinessGate(page) {
+  const url = origin + "/api/admin/passport/readiness";
+  const checks = [
+    { status: 401, error: "Sign in to view Passport readiness.", headers: { Accept: "application/json" } },
+    {
+      status: 403, error: "Open Passport administration directly from Exuma Secrets.",
+      headers: { Accept: "application/json", Origin: "https://example.invalid" },
+    },
+  ];
+  for (const check of checks) {
+    const response = await page.request.get(url, {
+      headers: check.headers, maxRedirects: 0, timeout: defaultTimeout,
+    });
+    try {
+      // Ignore unexpected response bodies and keep private values out of diagnostics.
+      assert.ok(response.status() === check.status, "Passport readiness did not return the expected anonymous status.");
+      const headers = response.headers();
+      const cache = (headers["cache-control"] ?? "").toLowerCase().split(",").map(value => value.trim());
+      const robots = (headers["x-robots-tag"] ?? "").toLowerCase().split(",").map(value => value.trim());
+      assert.ok(cache.includes("private") && cache.includes("no-store") && !cache.includes("public"),
+        "Passport readiness errors must be private and no-store.");
+      assert.ok(robots.includes("noindex"), "Passport readiness errors must be noindex.");
+      const mediaType = (headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
+      assert.ok(!headers.location && mediaType === "application/json",
+        "Passport readiness must return a JSON error without redirecting.");
+      const body = await response.json();
+      assert.ok(body && typeof body === "object" && !Array.isArray(body) &&
+        Object.keys(body).length === 1 && Object.hasOwn(body, "error") && body.error === check.error,
+        "Passport readiness returned an unexpected error envelope.");
+    } finally {
+      await response.dispose();
+    }
+  }
+}
+
 const suite = [
   { name: "Passport map and place search", path: "/map?collection=passport", test: passportMap },
   { name: "Passport map, directory and saved-stop listings", path: "/map?collection=passport", test: passportDirectory },
   { name: "Passport film availability and signed-out access", path: "/passport-preview", test: passportMediaAvailability },
+  { name: "Passport readiness sign-in gate", test: passportAdminReadinessGate },
   { name: "Grocery branch filter", path: "/groceries-in-exuma", test: groceryFilter },
   { name: "Public place review ratings", path: "/place/52", test: publicReviewRatings },
   { name: "Public review search", path: "/place/52", test: publicReviewSearch },
@@ -393,9 +429,11 @@ async function runCheck(browser, entry) {
     context = await browser.newContext({ viewport: { width: 1280, height: 950 }, reducedMotion: "reduce" });
     const page = await context.newPage();
     page.setDefaultTimeout(defaultTimeout);
-    const response = await page.goto(origin + entry.path, { waitUntil: "domcontentloaded", timeout: 18_000 });
-    assert.equal(response?.status(), 200, "Public page did not return HTTP 200.");
-    assert.equal(new URL(page.url()).origin, origin, "Public page redirected away from Exuma Secrets.");
+    if (entry.path) {
+      const response = await page.goto(origin + entry.path, { waitUntil: "domcontentloaded", timeout: 18_000 });
+      assert.equal(response?.status(), 200, "Public page did not return HTTP 200.");
+      assert.equal(new URL(page.url()).origin, origin, "Public page redirected away from Exuma Secrets.");
+    }
     await entry.test(page);
     return { name: entry.name, status: "pass" };
   } catch {
