@@ -213,9 +213,53 @@ async function newsletterSignup(page) {
   return "The opt-in form was ready and the public first issue loaded.";
 }
 
+export async function passportMediaAvailability(page) {
+  const response = await page.request.get(origin + "/account/passport/catalog.json", {
+    maxRedirects: 0, timeout: defaultTimeout,
+  });
+  let stamps;
+  try {
+    assert.equal(response.status(), 200, "The browser Passport catalog did not load.");
+    stamps = await response.json();
+  } finally {
+    await response.dispose();
+  }
+
+  assert.ok(Array.isArray(stamps) && stamps.length >= 67, "The Passport catalog lost published stamps.");
+  const ids = new Set();
+  for (const stamp of stamps) {
+    assert.match(stamp.id ?? "", /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+    assert.ok(!ids.has(stamp.id), "The film catalog lists a stamp twice.");
+    assert.equal(stamp.hasFilm, true, "A published stamp film is missing from private storage.");
+    ids.add(stamp.id);
+  }
+
+  const samples = ["allens-cay", "george-town-straw-market", "da-sand-bar"];
+  assert.ok(samples.every(id => ids.has(id)), "A monitored Passport film disappeared.");
+  const routes = samples.flatMap(id => [
+    "/passport-preview/media/" + id + ".webp",
+    "/passport-preview/media/" + id + ".mp4",
+    "/api/passport/media/v2/artwork/" + id,
+    "/api/passport/media/v2/films/" + id,
+  ]);
+  for (const route of routes) {
+    const media = await page.request.head(origin + route, { maxRedirects: 0, timeout: defaultTimeout });
+    try {
+      const headers = media.headers();
+      assert.equal(media.status(), 404, "A signed-out request reached a protected Passport asset.");
+      assert.match(headers["cache-control"] ?? "", /\bprivate\b/i);
+      assert.match(headers["cache-control"] ?? "", /\bno-store\b/i);
+      assert.equal(headers.location, undefined, "A protected Passport asset redirected while signed out.");
+    } finally {
+      await media.dispose();
+    }
+  }
+}
+
 const suite = [
   { name: "Passport map and place search", path: "/map?collection=passport", test: passportMap },
   { name: "Passport map, directory and saved-stop listings", path: "/map?collection=passport", test: passportDirectory },
+  { name: "Passport film availability and signed-out access", path: "/passport-preview", test: passportMediaAvailability },
   { name: "Grocery branch filter", path: "/groceries-in-exuma", test: groceryFilter },
   { name: "Both podcast players", path: "/podcast", test: podcastPlayback },
   { name: "Publisher podcast feed and Follow link", path: "/podcast", test: publisherPodcastFeed },
