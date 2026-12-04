@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { passportDirectory } from "./passport-directory-check.mjs";
 
 const origin = "https://exumasecretsapp.com";
 const mapHost = "[data-passport-map]";
@@ -15,9 +16,11 @@ async function passportMap(page) {
     { timeout: defaultTimeout },
   );
   const pinCount = await map.locator(".passport-map-pin").count();
-  const placeCount = await page.locator("[data-passport-place]").count();
-  assert.ok(placeCount > 0 && pinCount === placeCount,
-    "Expected a map pin for each Passport place. Found " + pinCount + " pins and " + placeCount + " places.");
+  const coordinateGroups = await page.locator("[data-passport-place]").evaluateAll(rows =>
+    new Set(rows.filter(row => ["exact", "area"].includes(row.dataset.pinStatus))
+      .map(row => row.dataset.latitude + "," + row.dataset.longitude)).size);
+  assert.ok(coordinateGroups > 0 && pinCount === coordinateGroups,
+    "Expected a marker for each distinct Passport map point.");
   assert.equal(await map.locator(".leaflet-tile").count(), 0, "Raster tile images reappeared on the Passport map.");
 
   const initialCoast = await page.locator(coastPath).getAttribute("d");
@@ -31,15 +34,17 @@ async function passportMap(page) {
     { timeout: defaultTimeout },
   );
 
-  const beach = "Tropic of Cancer Beach";
-  await page.getByRole("searchbox", { name: "Find a place" }).fill(beach);
-  await page.getByRole("status").getByText("1 matching place", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Show on map", exact: true })
-    .filter({ visible: true }).click();
-  await map.locator(".leaflet-popup-content").getByText(beach, { exact: true }).waitFor();
-
-  return "Coastline rendered and redrew on zoom. All " + pinCount +
-    " Passport pins loaded without raster tiles. Search and Show on map opened the Tropic of Cancer Beach pin.";
+  for (const [title, status] of [["Tropic of Cancer Beach", "exact"], ["Elizabeth Harbour", "area"]]) {
+    await page.getByRole("searchbox", { name: "Find a place" }).fill(title);
+    const row = page.locator(`[data-passport-place][data-pin-status="${status}"]`)
+      .filter({ has: page.getByRole("heading", { name: title, exact: true }) });
+    const primary = await row.locator("[data-place-primary]").getAttribute("href");
+    assert.match(primary ?? "", /^\/place\/[1-9]\d*$/);
+    await row.getByRole("button", { name: "Show on map", exact: true }).click();
+    const popup = map.locator(".leaflet-popup-content");
+    await popup.getByText(title, { exact: true }).waitFor();
+    await popup.locator(`a[href="${primary}"]`).waitFor();
+  }
 }
 
 async function groceryFilter(page) {
@@ -167,6 +172,7 @@ async function newsletterSignup(page) {
 
 const suite = [
   { name: "Passport map and place search", path: "/map?collection=passport", test: passportMap },
+  { name: "Passport map, directory and saved-stop listings", path: "/map?collection=passport", test: passportDirectory },
   { name: "Grocery branch filter", path: "/groceries-in-exuma", test: groceryFilter },
   { name: "Both podcast players", path: "/podcast", test: podcastPlayback },
   { name: "Travel-guide checkout sign-in", path: "/shop/travel-guide", test: checkoutGate },

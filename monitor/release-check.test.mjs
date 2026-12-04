@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { checkRelease, findUncheckedRelease, reportExists } from "./release-check.mjs";
+import { passportListingIndex } from "./passport-directory-check.mjs";
 
 const first = { id: "11111111-1234-4123-8123-111111111111", builtAt: "2026-12-03T02:30:00.000Z" };
 const second = { ...first, id: "22222222-1234-4123-8123-222222222222" };
@@ -32,6 +33,21 @@ test("the finder confirms stable releases and skips a completed release", async 
   assert.deepEqual(await findUncheckedRelease({ probe: sequence(first, first), hasReport, pause }), first);
   assert.equal(await findUncheckedRelease({ probe: sequence(first, second), hasReport, pause }), null);
   assert.equal(await findUncheckedRelease({ probe: sequence(first), hasReport: async () => true, pause }), null);
+  assert.deepEqual(await findUncheckedRelease({ probe: sequence(first, first), force: true,
+    hasReport: async () => assert.fail("A new monitor version must check the current website again."), pause }), first);
+  assert.equal(await findUncheckedRelease({ probe: sequence(first, second), force: true, pause }), null);
+});
+
+test("a Passport catalog omission, duplicate or broken place link fails the check", () => {
+  const cards = Array.from({ length: 67 }, (_, index) => ({
+    stamp: "stamp-" + index, paths: ["/place/" + (index + 1)], status: index < 50 ? "exact" : "area",
+    latitude: "23.5", longitude: "-75.75",
+  }));
+  assert.equal(passportListingIndex(cards).size, 67);
+  assert.throws(() => passportListingIndex(cards.slice(1)), /dropped below/);
+  assert.throws(() => passportListingIndex([{ ...cards[0], paths: cards[1].paths }, ...cards.slice(1)]), /shared/);
+  assert.throws(() => passportListingIndex([{ ...cards[0], paths: ["/explore"] }, ...cards.slice(1)]), /points outside/);
+  assert.throws(() => passportListingIndex([{ ...cards[0], latitude: "" }, ...cards.slice(1)]), /map reference is invalid/);
 });
 
 test("failed checks retry once and publish only sanitized results", async () => {

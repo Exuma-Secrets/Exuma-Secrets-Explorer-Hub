@@ -25,9 +25,9 @@ export async function reportExists(id, token, fetcher = fetch) {
   return artifacts.some(artifact => artifact.name === name && artifact.expired === false);
 }
 
-export async function findUncheckedRelease({ probe = fetchWebsiteRelease, pause = wait, hasReport }) {
+export async function findUncheckedRelease({ probe = fetchWebsiteRelease, pause = wait, hasReport, force = false }) {
   const first = await probe();
-  if (!first || await hasReport(first.id)) return null;
+  if (!first || (!force && await hasReport(first.id))) return null;
   await pause(4_000);
   const current = await probe();
   return current?.id === first.id ? current : null;
@@ -67,7 +67,8 @@ async function main() {
   if (mode === "find") {
     const token = process.env.RELEASE_HISTORY_TOKEN;
     if (!token) throw new Error("The workflow's read-only Actions token is unavailable.");
-    const release = await findUncheckedRelease({ hasReport: id => reportExists(id, token) });
+    const force = ["push", "workflow_dispatch"].includes(process.env.GITHUB_EVENT_NAME);
+    const release = await findUncheckedRelease({ force, hasReport: id => reportExists(id, token) });
     if (!release) {
       console.log("No unchecked stable website release was found.");
       return;
