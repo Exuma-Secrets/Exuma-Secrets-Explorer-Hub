@@ -77,30 +77,73 @@ async function podcastPlayback(page) {
     const player = page.locator(selector);
     await player.waitFor({ state: "visible" });
     await player.scrollIntoViewIfNeeded();
-    const initialTime = await player.evaluate((audio) => {
-      audio.muted = true;
-      void audio.play().catch(() => {});
-      return audio.currentTime;
-    });
-
-    try {
-      const result = await page.waitForFunction(({ selector, start }) => {
-        const audio = document.querySelector(selector);
-        if (!audio) return false;
-        if (audio.error) return { error: audio.error.message || "Media error " + audio.error.code };
-        if (!audio.paused && audio.readyState >= 2 && audio.currentTime > start + 0.2) {
-          return { seconds: audio.currentTime - start };
-        }
-        return false;
-      }, { selector, start: initialTime }, { timeout: defaultTimeout });
-      const playback = await result.jsonValue();
-      assert.ok(playback.seconds > 0, title + " failed to play. " + playback.error);
-      played.push(title);
-    } finally {
-      await player.evaluate((audio) => audio.pause()).catch(() => {});
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const startedAt = await player.evaluate(async (audio) => {
+          audio.muted = true;
+          if (audio.error) audio.load();
+          let timer;
+          try {
+            const started = await Promise.race([
+              audio.play().then(() => true, () => false),
+              new Promise(resolve => { timer = setTimeout(() => resolve(false), 20_000); }),
+            ]);
+            return started ? audio.currentTime : null;
+          } finally {
+            clearTimeout(timer);
+          }
+        });
+        assert.notEqual(startedAt, null, title + " could not start decoding.");
+        const result = await page.waitForFunction(({ selector, start }) => {
+          const audio = document.querySelector(selector);
+          if (!audio) return false;
+          if (audio.error) return { failed: true };
+          if (!audio.paused && audio.readyState >= 2 && audio.currentTime >= start + 0.25) {
+            return { played: true };
+          }
+          return false;
+        }, { selector, start: startedAt }, { timeout: 8_000 });
+        assert.equal((await result.jsonValue()).played, true, title + " failed during playback.");
+        played.push(title);
+        break;
+      } catch (error) {
+        if (attempt === 1) throw error;
+        await player.evaluate(audio => { audio.pause(); audio.load(); });
+      } finally {
+        await player.evaluate(audio => audio.pause()).catch(() => {});
+      }
     }
   }
   return "Both podcast players loaded media and advanced playback time. " + played.join(" and ") + ".";
+}
+
+async function publisherPodcastFeed(page) {
+  const url = origin + "/podcast/feed.xml";
+  await page.getByText("Follow in a podcast app", { exact: true }).click();
+  assert.equal(await page.getByLabel("Podcast feed link", { exact: true }).inputValue(), url);
+  const response = await page.request.get(url, { maxRedirects: 0, timeout: defaultTimeout });
+  try {
+    assert.equal(response.status(), 200);
+    assert.match(response.headers()["content-type"] ?? "", /^application\/rss\+xml\b/i);
+    const feed = await page.evaluate((xml) => {
+      const doc = new DOMParser().parseFromString(xml, "application/xml");
+      const entries = [...doc.querySelectorAll("rss > channel > item")];
+      return {
+        self: doc.getElementsByTagNameNS("http://www.w3.org/2005/Atom", "link")[0]?.getAttribute("href") ?? null,
+        keys: entries.map(item => item.querySelector("guid")?.textContent ?? ""),
+        mediaValid: entries.every(item => {
+          const media = item.querySelector("enclosure");
+          return media && /^https:\/\/muse\.ai\/podcasts\//.test(media.getAttribute("url") ?? "") &&
+            media.getAttribute("type") === "audio/mpeg" && /^[1-9]\d*$/.test(media.getAttribute("length") ?? "");
+        }),
+      };
+    }, await response.text());
+    assert.equal(feed.self, url);
+    assert.ok(feed.mediaValid && feed.keys.length >= 2 && feed.keys.every(Boolean) &&
+      new Set(feed.keys).size === feed.keys.length, "Expected the existing episodes and their distinct stable GUIDs.");
+  } finally {
+    await response.dispose();
+  }
 }
 
 async function checkoutGate(page) {
@@ -175,6 +218,7 @@ const suite = [
   { name: "Passport map, directory and saved-stop listings", path: "/map?collection=passport", test: passportDirectory },
   { name: "Grocery branch filter", path: "/groceries-in-exuma", test: groceryFilter },
   { name: "Both podcast players", path: "/podcast", test: podcastPlayback },
+  { name: "Publisher podcast feed and Follow link", path: "/podcast", test: publisherPodcastFeed },
   { name: "Travel-guide checkout sign-in", path: "/shop/travel-guide", test: checkoutGate },
   { name: "AI trip planner and sign-in", path: "/exuma-trip-planner", test: tripDraftSignIn },
   { name: "Exuma Insider signup and first issue", path: "/newsletter", test: newsletterSignup },
@@ -215,7 +259,11 @@ export async function runMonitor() {
   }
 
   try {
-    const checks = await Promise.all(suite.map((entry) => runCheck(browser, entry)));
+    // Test actual audio decoding before starting concurrent directory requests.
+    const playback = await runCheck(browser, suite.find(entry => entry.test === podcastPlayback));
+    const checked = await Promise.all(suite.filter(entry => entry.test !== podcastPlayback).map(entry => runCheck(browser, entry)));
+    const results = new Map([playback, ...checked].map(entry => [entry.name, entry]));
+    const checks = suite.map(entry => results.get(entry.name));
     return { checkedAt, checks };
   } finally {
     await browser.close().catch(() => {});
