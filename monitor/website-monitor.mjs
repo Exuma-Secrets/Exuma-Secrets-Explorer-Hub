@@ -65,6 +65,84 @@ async function groceryFilter(page) {
     " branch results, including Smittys Convenience and Exuma Markets Hoopers Bay.";
 }
 
+export async function publicReviewRatings(page) {
+  const placeId = 52;
+  const missingPlaceId = 2147483647;
+  const reviewPath = "/api/reviews";
+  async function read(path, status = 200) {
+    const response = await page.request.get(origin + reviewPath + path, {
+      maxRedirects: 0, timeout: defaultTimeout, headers: { Accept: "application/json" },
+    });
+    try {
+      assert.equal(response.status(), status, "Unexpected public review response status for " + path);
+      if (status !== 200) return null;
+      assert.match(response.headers()["content-type"] ?? "", /^application\/json\b/i);
+      return await response.json();
+    } finally {
+      await response.dispose();
+    }
+  }
+
+  const [summary, reviews, legacy] = await Promise.all([
+    read("/public-summary/" + placeId),
+    read("/poi/" + placeId),
+    read("/rating/" + placeId),
+    read("/public-summary/" + missingPlaceId, 404),
+  ]);
+  assert.ok(summary && typeof summary === "object" && !Array.isArray(summary),
+    "Expected a public review summary object.");
+  assert.deepEqual(Object.keys(summary).sort(), [
+    "audience", "available", "average", "complete", "contract", "poiId", "ratingCount", "reviewCount", "textOnlyCount",
+  ], "Unexpected fields in the public review summary.");
+  assert.equal(summary.contract, "anonymous-public-reviews-v1");
+  assert.equal(summary.poiId, placeId);
+  assert.equal(summary.audience, "anonymous");
+  assert.equal(summary.complete, true);
+  assert.equal(summary.available, true);
+
+  assert.ok(Array.isArray(reviews), "Expected the legacy public review list.");
+  const ids = new Set();
+  const scores = [];
+  let textOnlyCount = 0;
+  for (const review of reviews) {
+    const id = String(review?.id);
+    assert.ok(/^[1-9]\d*$/.test(id) && !ids.has(id) && review.poiId === placeId,
+      "The public review list contains an invalid or duplicate review.");
+    ids.add(id);
+    assert.ok(review.moderationStatus === "approved" && !review.flagged,
+      "The public review list contains a review that is not approved.");
+    if (review.rating == null && typeof review.comment === "string" && review.comment.trim()) {
+      textOnlyCount += 1;
+      continue;
+    }
+    const score = Number(review.rating);
+    assert.ok((typeof review.rating === "number" || typeof review.rating === "string") &&
+      Number.isInteger(score) && score >= 1 && score <= 5, "The public review list contains an invalid rating.");
+    scores.push(score);
+  }
+
+  const sum = scores.reduce((total, score) => total + score, 0);
+  const average = digits => {
+    const scale = 10 ** digits;
+    return scores.length ? Math.round(sum * scale / scores.length) / scale : null;
+  };
+  assert.equal(summary.average, average(1), "The compact rating does not agree with approved reviews.");
+  assert.equal(summary.ratingCount, scores.length);
+  assert.equal(summary.textOnlyCount, textOnlyCount);
+  assert.equal(summary.reviewCount, reviews.length);
+
+  assert.ok(legacy && typeof legacy === "object" && !Array.isArray(legacy),
+    "Expected the legacy rating response.");
+  assert.deepEqual(Object.keys(legacy).sort(), ["avgRating", "reviewCount"], "Unexpected legacy rating fields.");
+  assert.equal(legacy.reviewCount, reviews.length);
+  const legacyAverage = legacy.avgRating;
+  assert.ok(legacyAverage === null || typeof legacyAverage === "number" ||
+    typeof legacyAverage === "string" && /^[1-5](?:\.\d{1,2})?$/.test(legacyAverage),
+    "Expected the legacy average rating as a number, decimal string, or null.");
+  assert.equal(legacyAverage === null ? null : Number(legacyAverage), average(2),
+    "The legacy rating does not agree with approved reviews.");
+}
+
 const episodes = [
   { id: "8cb49ca4426338160baf", title: "Little Exuma: One Beach, One Good Lunch" },
   { id: "b322fc57227908e5abc0", title: "The Swirly Sea of Exuma" },
@@ -261,6 +339,7 @@ const suite = [
   { name: "Passport map, directory and saved-stop listings", path: "/map?collection=passport", test: passportDirectory },
   { name: "Passport film availability and signed-out access", path: "/passport-preview", test: passportMediaAvailability },
   { name: "Grocery branch filter", path: "/groceries-in-exuma", test: groceryFilter },
+  { name: "Public place review ratings", path: "/place/52", test: publicReviewRatings },
   { name: "Both podcast players", path: "/podcast", test: podcastPlayback },
   { name: "Publisher podcast feed and Follow link", path: "/podcast", test: publisherPodcastFeed },
   { name: "Travel-guide checkout sign-in", path: "/shop/travel-guide", test: checkoutGate },
